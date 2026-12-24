@@ -4,6 +4,7 @@ import {
   compactDynamicToolOutput,
   mcpToolResultOutput,
   toolOutputImages,
+  SEND_TO_USER_TOOL_NAME,
 } from "@t3tools/shared/toolOutput";
 import { makeProviderTextDeltaCoalescer } from "./ProviderTextDeltaCoalescer.ts";
 import {
@@ -89,6 +90,7 @@ import {
   type SDKAssistantMessage,
   type SDKAPIRetryMessage,
   type SDKMessage,
+  type SDKPermissionDeniedMessage,
   type SDKRateLimitInfo,
   type SDKResultMessage,
   type SDKUserMessage,
@@ -5214,13 +5216,22 @@ function claudeSubagentRawResultText(output: ClaudeNativeToolOutput): string {
   return claudeNativeToolOutputText(output);
 }
 
-/** Drops the guidance Claude Code wraps around its classifier's reason for the model. */
-function claudePermissionDenialReason(toolResult: ClaudeToolResultContentBlock): string {
-  const reason = claudeSubagentRawResultText(claudeNativeToolOutputFromToolResult(toolResult))
-    .replace(/^Permission for this action .*?Reason: /su, "")
-    .replace(/ If you have other tasks that don't depend on this action.*$/su, "")
-    .trim();
-  return withoutTrailingHighSurrogate(reason.slice(0, 400));
+/**
+ * Only calls Claude Code blocked itself send `permission_denied`; a result's `permission_denials`
+ * also lists what the user declined.
+ */
+function claudeBlockedCallNotice(message: SDKPermissionDeniedMessage, agent?: string): string {
+  // Without a reason, the message can quote the whole blocked command.
+  const reason = withoutTrailingHighSurrogate(
+    (message.decision_reason?.trim() || message.message).slice(0, 400),
+  );
+  return `Claude Code blocked ${message.tool_name}${agent === undefined ? "" : ` in ${agent}`}: ${reason}`;
+}
+
+function passClaudeBlockedCalls(turn: ActiveClaudeTurnContext, exceptBatch?: string) {
+  for (const call of turn.blockedToolCalls.values()) {
+    if (exceptBatch === undefined || call.batch !== exceptBatch) call.stands = false;
+  }
 }
 
 function isClaudeSubagentAsyncLaunchAck(output: ClaudeNativeToolOutput): boolean {
@@ -6419,10 +6430,12 @@ interface ActiveClaudeTurnContext {
   readonly steerBackgroundMoves: Map<string, Deferred.Deferred<void>>;
   // Top-level tool uses without a result yet, in arrival order, keyed to their assistant message id.
   readonly unresolvedToolUseBatches: Map<string, string>;
-  // Each result lists only its own native turn's denials, and a steered turn spans several.
-  readonly permissionDenials: Array<SDKResultMessage["permission_denials"][number]>;
-  // A result lists denied tool calls without a reason; only their tool results carry one.
-  readonly toolErrors: Map<string, ClaudeToolResultContentBlock>;
+  // Calls Claude Code blocked, by notice: a retry shares its row. One stands until Claude gets past
+  // it. `batch` is the assistant message id.
+  readonly blockedToolCalls: Map<
+    string,
+    { readonly nativeItemId: string; readonly batch: string | undefined; stands: boolean }
+  >;
   // A completed result whose turn stays open while Claude still holds a steer; it settles the
   // turn if Claude drops that steer instead of starting it.
   heldResult: SDKResultMessage | undefined;
@@ -6883,6 +6896,15 @@ function claudeCreatedTaskFromText(
 }
 
 const CLAUDE_TASK_TOOL_NAMES = new Set(["TaskCreate", "TaskUpdate", "TaskList"]);
+/** Calls that only plan or report, so they never show that Claude got past a blocked call. */
+const CLAUDE_BOOKKEEPING_TOOL_NAMES = new Set([
+  ...CLAUDE_TASK_TOOL_NAMES,
+  "TaskGet",
+  "TodoWrite",
+  "ToolSearch",
+  "SendUserMessage",
+  `mcp__t3-code__${SEND_TO_USER_TOOL_NAME}`,
+]);
 // A forked skill's or stopped agent's notification summary only repeats its title.
 function claudeNotificationResult(
   summary: string | undefined,
@@ -7500,11 +7522,16 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           turn: ActiveClaudeTurnContext,
           nativeItemId: string,
           notice: string,
+          options?: {
+            readonly level: "info" | "warning";
+            readonly sessionScoped?: boolean;
+          },
         ) {
           const now = yield* DateTime.now;
           yield* emitProviderEvent({
             type: "turn_item.updated",
             driver: CLAUDE_PROVIDER,
+            ...(options?.sessionScoped === true ? { sessionScoped: true } : {}),
             turnItem: {
               id: idAllocator.derive.turnItemFromProviderItem({
                 driver: CLAUDE_PROVIDER,
@@ -7523,6 +7550,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               parentItemId: null,
               ordinal: yield* resolveItemOrdinal(turn, nativeItemId),
               type: "system_notice",
+              ...(options === undefined ? {} : { level: options.level }),
               status: "completed",
               title: notice,
               message: notice,
@@ -7590,8 +7618,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         const providerRetries = yield* Ref.make(
           new Map<OrchestrationV2ProviderTurn["id"], ActiveClaudeProviderRetry>(),
         );
-        // Tool calls T3 did not allow. Claude lists T3's own denials next to the ones it made itself.
-        const hostDeniedToolUseIds = new Set<string>();
         const pendingRuntimeRequests = yield* Ref.make(
           new Map<string, PendingClaudeRuntimeRequest>(),
         );
@@ -12187,58 +12213,15 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             yield* announceFastMode(input.context, input.result);
           }
 
-          const denials =
-            input.status === "completed"
-              ? input.context.permissionDenials.filter(
-                  (denial) => !hostDeniedToolUseIds.has(denial.tool_use_id),
-                )
-              : [];
-          for (const denial of input.context.permissionDenials) {
-            hostDeniedToolUseIds.delete(denial.tool_use_id);
-          }
-          if (denials.length > 0) {
-            const nativeItemId = `permission-denied:${input.context.providerTurnId}`;
-            const notice = denials
-              .map(({ tool_name, tool_use_id }) => {
-                const toolError = input.context.toolErrors.get(tool_use_id);
-                const reason =
-                  toolError === undefined ? "" : claudePermissionDenialReason(toolError);
-                return `Claude Code blocked ${tool_name}: ${reason || "no reason was given."}`;
-              })
-              .join("\n");
-            yield* emitProviderEvent({
-              type: "turn_item.updated",
-              driver: CLAUDE_PROVIDER,
-              turnItem: {
-                id: idAllocator.derive.turnItemFromProviderItem({
-                  driver: CLAUDE_PROVIDER,
-                  nativeItemId,
-                }),
-                threadId: input.context.input.threadId,
-                runId: input.context.input.runId,
-                nodeId: input.context.input.rootNodeId,
-                providerThreadId: input.context.input.providerThread.id,
-                providerTurnId: input.context.providerTurnId,
-                nativeItemRef: {
-                  driver: CLAUDE_PROVIDER,
-                  nativeId: nativeItemId,
-                  strength: "weak",
-                },
-                parentItemId: null,
-                ordinal: yield* resolveItemOrdinal(input.context, nativeItemId),
-                type: "system_notice",
+          let permissionDenied = false;
+          if (input.status === "completed") {
+            for (const [notice, call] of input.context.blockedToolCalls) {
+              if (!call.stands) continue;
+              permissionDenied = true;
+              yield* emitSystemNotice(input.context, call.nativeItemId, notice, {
                 level: "warning",
-                status: "completed",
-                title:
-                  denials.length === 1
-                    ? notice
-                    : `Claude Code blocked ${denials.length} tool calls`,
-                message: notice,
-                startedAt: input.completedAt,
-                completedAt: input.completedAt,
-                updatedAt: input.completedAt,
-              },
-            });
+              });
+            }
           }
 
           const threadDisposition = input.threadDisposition ?? "reusable";
@@ -12278,7 +12261,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   runOrdinal: input.context.input.runOrdinal,
                   status: input.status,
                   failure: null,
-                  ...(denials.length > 0 ? { permissionDenied: true as const } : {}),
+                  ...(permissionDenied ? { permissionDenied: true as const } : {}),
                   threadDisposition,
                   ...(promptDropped ? { promptDropped: true as const } : {}),
                 };
@@ -12767,6 +12750,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             }
           }
           const isWakeTurnStart = isClaudeTurnStartMessage(message);
+          const isBlockedCall =
+            message.type === "system" && message.subtype === "permission_denied";
           const isWakeEvidence =
             isPendingTaskNotification ||
             isPendingSubagentNotification ||
@@ -12777,7 +12762,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             message.type === "assistant" ||
             message.type === "user" ||
             message.type === "result" ||
-            message.type === "rate_limit_event";
+            message.type === "rate_limit_event" ||
+            isBlockedCall;
           if (!isWakeEvidence) {
             return;
           }
@@ -12793,7 +12779,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             retired != null &&
             (isClaudeRootTurnFrame(message) ||
               message.type === "result" ||
-              message.type === "rate_limit_event")
+              message.type === "rate_limit_event" ||
+              isBlockedCall)
           ) {
             if (isClaudeEmptyTaskNotificationSuccess(message)) {
               yield* setRetiredLatch(wakeInput.nativeThreadId, "unopened");
@@ -13574,6 +13561,27 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             }
             return;
           }
+          if (
+            message.type === "system" &&
+            message.subtype === "permission_denied" &&
+            message.agent_id !== undefined
+          ) {
+            const active = yield* Ref.get(activeTurn);
+            const turn = active ?? liveQuery.lastTurn;
+            if (turn === null) return;
+            const agent = (yield* Ref.get(sessionSubagentsByTaskId)).get(message.agent_id)?.task;
+            yield* emitSystemNotice(
+              turn,
+              `permission-denied:${message.tool_use_id}`,
+              claudeBlockedCallNotice(
+                message,
+                agent?.title ? `subagent "${agent.title}"` : "a subagent",
+              ),
+              // A background agent can be blocked with no run left to store the notice.
+              { level: "info", sessionScoped: active === null },
+            );
+            return;
+          }
           const context =
             (yield* Ref.get(activeTurn)) ??
             (yield* settledTurnForSubagentFrame(liveQuery.nativeThreadId, message));
@@ -14349,6 +14357,21 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             return;
           }
 
+          if (message.type === "system" && message.subtype === "permission_denied") {
+            const notice = claudeBlockedCallNotice(message);
+            const nativeItemId =
+              context.blockedToolCalls.get(notice)?.nativeItemId ??
+              `permission-denied:${message.tool_use_id}`;
+            context.blockedToolCalls.set(notice, {
+              nativeItemId,
+              batch: context.unresolvedToolUseBatches.get(message.tool_use_id),
+              stands: true,
+            });
+            // Quiet until the turn ends on it.
+            yield* emitSystemNotice(context, nativeItemId, notice, { level: "info" });
+            return;
+          }
+
           if (
             message.type === "system" &&
             (message.subtype === "model_refusal_fallback" ||
@@ -14959,10 +14982,19 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           for (const { toolResult, output } of claudeToolResultEntriesFromMessage(message)) {
             // A foreground fork's stream opens with a placeholder result for its own launch call.
             if (parentToolUseIdFromSdkMessage(message) === toolResult.tool_use_id) continue;
-            context.unresolvedToolUseBatches.delete(toolResult.tool_use_id);
-            if (isClaudeToolResultError(toolResult)) {
-              context.toolErrors.set(toolResult.tool_use_id, toolResult);
+            // A later call that worked means Claude carried on. A sibling from the blocked call's
+            // own message was already sent when the block arrived.
+            const batch = context.unresolvedToolUseBatches.get(toolResult.tool_use_id);
+            const toolName = findToolCall(context, toolResult.tool_use_id)?.toolName ?? "";
+            if (
+              batch !== undefined &&
+              // T3 declines a presented plan to end the turn, but the plan is what the turn was for.
+              (toolName === "ExitPlanMode" || !isClaudeToolResultError(toolResult)) &&
+              !CLAUDE_BOOKKEEPING_TOOL_NAMES.has(toolName)
+            ) {
+              passClaudeBlockedCalls(context, batch);
             }
+            context.unresolvedToolUseBatches.delete(toolResult.tool_use_id);
             const subagent = yield* resolveSubagentByToolUseId(context, toolResult.tool_use_id);
             const runHandles = parseClaudeWorkflowRunHandles(claudeNativeToolOutputValue(output));
             if (subagent !== undefined && runHandles !== undefined) {
@@ -15269,7 +15301,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             const interrupted = (yield* Ref.get(interruptedTurns)).has(context.providerTurnId);
             const wasSteered = (yield* Ref.get(steeredTurns)).has(context.providerTurnId);
             absorbHeldResult(context);
-            context.permissionDenials.push(...(message.permission_denials ?? []));
             if (!interrupted && wasSteered && isClaudeActiveSteeringAbortResult(message)) {
               const cutOffReply = context.assistant.lastReply;
               context.assistant.lastReply = null;
@@ -16082,13 +16113,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           });
         });
 
-        const canUseTool: CanUseTool = async (toolName, toolInput, callbackOptions) => {
-          // Recorded first: a steer or Stop can end the turn before the withdrawn answer returns.
-          hostDeniedToolUseIds.add(callbackOptions.toolUseID);
-          const result = await runPromise(canUseToolEffect(toolName, toolInput, callbackOptions));
-          if (result.behavior === "allow") hostDeniedToolUseIds.delete(callbackOptions.toolUseID);
-          return result;
-        };
+        const canUseTool: CanUseTool = (toolName, toolInput, callbackOptions) =>
+          runPromise(canUseToolEffect(toolName, toolInput, callbackOptions));
 
         const onElicitationEffect = Effect.fn("ClaudeAdapter.onElicitation")(function* (
           request: ElicitationRequest,
@@ -17571,8 +17597,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               steerUuids: new Set(),
               steerBackgroundMoves: new Map(),
               unresolvedToolUseBatches: new Map(),
-              permissionDenials: [],
-              toolErrors: new Map(),
+              blockedToolCalls: new Map(),
               heldResult: undefined,
               executedModel: undefined,
               fastRequested: querySession.selection.settings.fastMode === true,
@@ -18178,6 +18203,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 return next;
               });
               yield* emitSteerStatus(currentTurn, messageId, "pending");
+              // The user has spoken since those calls were blocked. A later block still counts.
+              if (currentTurn.pendingSteers.get(steerUuid)?.direct === true) {
+                passClaudeBlockedCalls(currentTurn);
+              }
               yield* existing.query.offer(userMessage, commitOffer);
             }).pipe(Effect.provideService(Scheduler.MaxOpsBeforeYield, Number.POSITIVE_INFINITY));
             yield* Effect.uninterruptibleMask((restore) =>

@@ -311,7 +311,7 @@ export type ProjectionSettlementCandidate = Pick<
   Pick<OrchestrationV2AppThread, "lastSnoozeWakeAt"> & {
     /** Latest user or MCP agent message; automatic server and provider wakes are excluded. */
     readonly latestResumingMessageAt: DateTime.Utc | null;
-    /** The displayed run has blocked tool calls, and the thread was not opened since it ended. */
+    /** The displayed run ended on blocked tool calls, and the thread was not opened since. */
     readonly hasUnseenPermissionDenial?: boolean;
   };
 
@@ -2863,7 +2863,6 @@ function isQuietRunForShell(
 ): boolean {
   return (
     run.status === "completed" &&
-    run.permissionDenied !== true &&
     run.output === undefined &&
     projection.messages.some(
       (message) => message.id === run.userMessageId && message.scheduledTaskId !== undefined,
@@ -13135,7 +13134,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             WHERE prompt.message_id = json_extract(${run}.payload_json, '$.userMessageId')
               AND json_extract(prompt.payload_json, '$.scheduledTaskId') IS NOT NULL
           )
-          AND json_extract(${run}.payload_json, '$.permissionDenied') IS NULL
         ) THEN NULL
         WHEN EXISTS (
           SELECT 1 FROM orchestration_v2_projection_messages said
@@ -14621,8 +14619,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               latestRunStopRequested: state.latestRunStopRequested,
               latestRunBackgroundWake: state.latestRunBackgroundWake,
               latestRunQuiet: state.latestRunQuiet,
-              latestRunPermissionDenied: state.latestRunPermissionDenied,
-              lastVisitedAt: state.thread.lastVisitedAt,
               pendingRuntimeRequest: state.pendingRuntimeRequest,
               pendingBackgroundTasks: state.pendingBackgroundTasks,
               runningSubagentCount: state.runningSubagentCount,
